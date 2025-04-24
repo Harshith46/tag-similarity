@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 # Constants
-COSINE_SIMILARITY_THRESHOLD = 0.9  # Threshold for considering tags as similar (80%)
+COSINE_SIMILARITY_THRESHOLD = 0.8 # Threshold for considering tags as similar (80%)
 
 # Initialize Azure OpenAI components
 embeddings = AzureOpenAIEmbeddings(
