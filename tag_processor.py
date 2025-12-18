@@ -9,7 +9,6 @@ import time
 from typing import List, Dict, Any
 import logging
 import shutil
-from sklearn.cluster import DBSCAN
 import numpy as np
 
 # Configure logging
@@ -265,20 +264,25 @@ def find_similar_tags(tag: Dict[str, Any], all_tags: List[Dict[str, Any]], simil
         logger.error(f"Error finding similar tags: {str(e)}")
         raise
 
-def get_all_similar_tags(similarity_threshold: float = COSINE_SIMILARITY_THRESHOLD, progress_callback=None) -> List[Dict[str, Any]]:
+def get_all_similar_tags(publisher: str, similarity_threshold: float = COSINE_SIMILARITY_THRESHOLD, progress_callback=None) -> List[Dict[str, Any]]:
     """
-    Get all tags with their similar tags, ensuring no tag appears more than once.
+    Get all tags with their similar tags for a specific publisher.
     
     Args:
-        similarity_threshold: Minimum cosine similarity threshold (defaults to COSINE_SIMILARITY_THRESHOLD)
+        publisher: Name of the publisher
+        similarity_threshold: Minimum cosine similarity threshold
         progress_callback: Callback function to update progress
         
     Returns:
         List of tags with their similar tags
     """
     try:
-        # Get all tags from the database
-        table = db.open_table(TABLE_NAME)
+        # Get publisher-specific table
+        table_name = f"{publisher}_tags"
+        if table_name not in db.table_names():
+            raise ValueError(f"No data found for publisher: {publisher}")
+            
+        table = db.open_table(table_name)
         all_tags = table.to_pandas().to_dict('records')
         
         results = []
@@ -309,8 +313,8 @@ def get_all_similar_tags(similarity_threshold: float = COSINE_SIMILARITY_THRESHO
             
             # Update progress
             if progress_callback:
-                progress = (i + 1) / total_tags * 100
-                progress_callback(progress)
+                progress = min(((i + 1) / total_tags) * 100, 100.0)
+                progress_callback(progress, "Finding similar tags")
         
         return results
         
@@ -401,18 +405,221 @@ def reinitialize_db() -> None:
     global db
     db = lancedb.connect("./lancedb")
 
+def create_vector_db_from_csv(csv_path: str, publisher_name: str, progress_callback=None) -> None:
+    """
+    Create or update the LanceDB table with tag data and embeddings for a specific publisher.
+    
+    Args:
+        csv_path: Path to the CSV file
+        publisher_name: Name of the publisher
+        progress_callback: Callback function to update progress
+    """
+    try:
+        # Read the CSV file
+        df = pd.read_csv(csv_path)
+        
+        # Process embeddings in batches
+        batch_size = 100
+        total_rows = len(df)
+        all_embeddings = []
+        
+        logger.info(f"Processing all {total_rows} tags in batches of {batch_size}...")
+        
+        # Process embeddings in batches
+        total_batches = (total_rows + batch_size - 1) // batch_size  # Calculate total batches
+        for batch_num, i in enumerate(range(0, total_rows, batch_size), 1):
+            batch = df.iloc[i:i+batch_size]
+            try:
+                # Create embeddings for this batch
+                batch_embeddings = create_embeddings_with_retry(batch['name'].tolist())
+                all_embeddings.extend(batch_embeddings)
+                
+                # Log progress - calculate based on actual embeddings created
+                embeddings_created = len(all_embeddings)
+                progress = min((embeddings_created / total_rows) * 100, 100.0)
+                if progress_callback:
+                    progress_callback(progress, f"Processing batch {batch_num} of {total_batches}")
+                
+                logger.info(f"Processed batch {batch_num}/{total_batches} ({embeddings_created}/{total_rows} tags)")
+                
+            except Exception as e:
+                logger.error(f"Error processing batch {batch_num}: {str(e)}")
+                # Fill failed batch with zero vectors
+                all_embeddings.extend([[0.0] * 1536] * len(batch))
+                # Update progress even for failed batches
+                embeddings_created = len(all_embeddings)
+                progress = min((embeddings_created / total_rows) * 100, 100.0)
+                if progress_callback:
+                    progress_callback(progress, f"Processing batch {batch_num} of {total_batches} (failed, using zero vectors)")
+        
+        # Add embeddings to the dataframe
+        df['vector'] = all_embeddings
+        
+        # Update progress to 100% before storing
+        if progress_callback:
+            progress_callback(100.0, "Storing embeddings in database")
+        
+        # Create publisher-specific table name
+        table_name = f"{publisher_name}_tags"
+        
+        # Create or update the LanceDB table
+        if table_name in db.table_names():
+            table = db.open_table(table_name)
+            table.add(df)
+        else:
+            table = db.create_table(
+                table_name,
+                data=df,
+                mode="overwrite"
+            )
+        
+        logger.info(f"Successfully processed {total_rows} tags and stored in LanceDB for publisher {publisher_name}")
+        
+    except Exception as e:
+        logger.error(f"Error creating vector database: {str(e)}")
+        raise
+
+def analyze_tag_groups(groups: List[Dict[str, Any]], progress_callback=None) -> List[Dict[str, Any]]:
+    """
+    Analyze tag groups to identify mergeable tags based on name variations.
+    
+    Args:
+        groups: List of tag groups from get_all_similar_tags
+        progress_callback: Callback function to update progress
+        
+    Returns:
+        List of dictionaries containing main tag and mergeable tags
+    """
+    try:
+        mergeable_groups = []
+        total_groups = len(groups)
+        
+        if progress_callback:
+            progress_callback(0, "Starting group analysis", 0, total_groups)
+        
+        for i, group in enumerate(groups):
+            main_tag = group['main_tag']
+            similar_tags = group['similar_tags']
+            
+            # Skip if no similar tags
+            if not similar_tags:
+                continue
+                
+            # Create prompt for OpenAI to verify name variations
+            prompt = f"""
+            Analyze these tags and determine if they are name variations of the same tag:
+
+            Main Tag: {main_tag['name']} (Stories: {main_tag.get('story_count', 0)})
+            Similar Tags:
+            {chr(10).join([f"- {tag['name']} (Stories: {tag.get('story_count', 0)})" for tag in similar_tags])}
+
+            Please analyze if these tags are name variations of the same tag, considering:
+            1. Exact name variations (e.g., "Share Market" and "ShareMarket")
+            2. Common separators (e.g., dots, spaces, hyphens)
+            3. Case differences
+            4. Common abbreviations
+
+            DO NOT consider semantic similarity if the names are not variations.
+            For example, "Stock Market" and "Share Market" should NOT be merged even if they are related concepts.
+
+            Return your analysis in this format:
+            CAN_MERGE: [true/false]
+            REASON: [brief explanation of name variation]
+            """
+            
+            try:
+                # Get AI response
+                response = chat_llm.invoke(prompt)
+                response_text = response.content
+                
+                # Parse response
+                can_merge = "CAN_MERGE: true" in response_text
+                reason = response_text.split("REASON:")[1].strip() if "REASON:" in response_text else ""
+                
+                if can_merge:
+                    mergeable_groups.append({
+                        'main_tag': main_tag,
+                        'mergeable_tags': similar_tags,
+                        'reason': reason
+                    })
+                
+                # Update progress
+                if progress_callback:
+                    progress = min(((i + 1) / total_groups) * 100, 100.0)
+                    progress_callback(
+                        progress,
+                        f"Analyzing group {i + 1} of {total_groups}",
+                        i + 1,
+                        total_groups
+                    )
+                    
+            except Exception as e:
+                logger.error(f"Error analyzing group with main tag {main_tag['name']}: {str(e)}")
+                continue
+        
+        # Ensure progress reaches 100% when complete
+        if progress_callback:
+            progress_callback(100.0, "Analysis complete", total_groups, total_groups)
+        
+        return mergeable_groups
+        
+    except Exception as e:
+        logger.error(f"Error analyzing tag groups: {str(e)}")
+        raise
+
+def generate_merge_csv(publisher: str, output_path: str = "mergeable_tags.csv", progress_callback=None) -> None:
+    """
+    Generate a CSV file with mergeable tags for a publisher.
+    
+    Args:
+        publisher: Name of the publisher
+        output_path: Path to save the CSV file
+        progress_callback: Callback function to update progress
+    """
+    try:
+        # Get similar tags
+        logger.info(f"Getting similar tags for publisher: {publisher}")
+        similar_tag_groups = get_all_similar_tags(publisher)
+        logger.info(f"Found {len(similar_tag_groups)} similar tag groups")
+        
+        # Analyze groups for mergeable tags
+        logger.info("Analyzing groups for mergeable tags")
+        mergeable_groups = analyze_tag_groups(similar_tag_groups, progress_callback)
+        logger.info(f"Found {len(mergeable_groups)} mergeable groups")
+        
+        # Create CSV data
+        csv_data = []
+        for group in mergeable_groups:
+            main_tag = group['main_tag']
+            for mergeable_tag in group['mergeable_tags']:
+                csv_data.append({
+                    'Main Tag': main_tag['name'],
+                    'Main Tag ID': main_tag['tag_id'],
+                    'Main Tag Stories': main_tag.get('story_count', 0),
+                    'Mergeable Tag': mergeable_tag['name'],
+                    'Mergeable Tag ID': mergeable_tag['tag_id'],
+                    'Mergeable Tag Stories': mergeable_tag.get('story_count', 0),
+                    'Similarity Score': f"{(mergeable_tag['similarity'] * 100):.1f}%",
+                    'Reason': group['reason']
+                })
+        
+        # Create DataFrame and save to CSV
+        logger.info(f"Creating CSV with {len(csv_data)} rows")
+        df = pd.DataFrame(csv_data)
+        df.to_csv(output_path, index=False)
+        logger.info(f"Generated mergeable tags CSV at {output_path}")
+        
+    except Exception as e:
+        logger.error(f"Error generating merge CSV: {str(e)}")
+        raise
+
 if __name__ == "__main__":
     try:
-        # Only clear database if it doesn't exist
-        if not os.path.exists("./lancedb"):
-            clear_database()
-            # Reinitialize LanceDB connection
-            reinitialize_db()
-            # Create the vector database
-            create_vector_db()
-        else:
-            # Just reinitialize the connection
-            reinitialize_db()
+        # Clear the existing database
+        clear_database()
+        
+        # Reinitialize LanceDB connection
+        reinitialize_db()
         
         # Show table information
         print("\n=== Table Information ===")
@@ -420,17 +627,8 @@ if __name__ == "__main__":
         print(f"Total Tags: {info['row_count']}")
         print(f"Available Columns: {info['columns']}")
         
-        # Get all similar tags
-        similar_tag_groups = get_all_similar_tags()
-        
-        # Print similar tag groups
-        print("\n=== Similar Tag Groups ===")
-        for i, group in enumerate(similar_tag_groups, 1):
-            print(f"\nGroup {i}:")
-            print(f"Main Tag: {group['main_tag']['name']} (ID: {group['main_tag']['tag_id']})")
-            print("Similar Tags:")
-            for tag in group['similar_tags']:
-                print(f"- {tag['name']} (ID: {tag['tag_id']}, Similarity: {tag['similarity']:.2f})")
+        print("\nDatabase cleared and ready for new data.")
+        print("Please use the web interface to upload CSV files and create embeddings.")
         
     except Exception as e:
         logger.error(f"Error in main execution: {str(e)}") 
