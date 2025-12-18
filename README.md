@@ -44,7 +44,7 @@ Before you begin, ensure you have the following installed:
 If you have the repository URL:
 ```bash
 git clone <repository-url>
-cd Tags
+cd tag-similarity-explorer
 ```
 
 Or download and extract the ZIP file to your desired location.
@@ -53,7 +53,7 @@ Or download and extract the ZIP file to your desired location.
 
 1. **Navigate to the project directory:**
    ```bash
-   cd Tags
+   cd tag-similarity-explorer
    ```
 
 2. **Create a virtual environment (recommended):**
@@ -149,7 +149,7 @@ This will:
 
 1. **Open a terminal and navigate to the project root:**
    ```bash
-   cd /path/to/Tags
+   cd /path/to/tag-similarity-explorer
    ```
 
 2. **Activate your virtual environment** (if using one):
@@ -177,7 +177,7 @@ This will:
 
 2. **Navigate to the frontend directory:**
    ```bash
-   cd /path/to/Tags/frontend
+   cd /path/to/tag-similarity-explorer/frontend
    ```
 
 3. **Start the Vite development server:**
