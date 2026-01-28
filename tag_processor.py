@@ -1,15 +1,18 @@
 import os
-import pandas as pd
-from dotenv import load_dotenv
-from langchain_openai import AzureChatOpenAI, AzureOpenAIEmbeddings
-from langchain.prompts import ChatPromptTemplate
-from langchain.chains import LLMChain
-import lancedb
+import re
 import time
 from typing import List, Dict, Any
+
+import lancedb
+import numpy as np
+import pandas as pd
+from dotenv import load_dotenv
+from langchain.chains import LLMChain
+from langchain.prompts import ChatPromptTemplate
+from langchain_openai import AzureChatOpenAI, AzureOpenAIEmbeddings
+
 import logging
 import shutil
-import numpy as np
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -19,7 +22,66 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 # Constants
-COSINE_SIMILARITY_THRESHOLD = 0.8 # Threshold for considering tags as similar (80%)
+COSINE_SIMILARITY_THRESHOLD = 0.8  # Default similarity threshold (80%)
+NEIGHBOR_K = 20  # Number of nearest neighbors to inspect per tag
+
+
+_NAME_NORMALIZE_RE = re.compile(r"[\\s._\\-]+")
+_PARENS_RE = re.compile(r"\\(([^)]*)\\)")
+
+
+def normalize_tag_name(name: str) -> str:
+    """
+    Normalize a tag name for string-based similarity:
+    - lowercase
+    - remove spaces, dots, underscores, hyphens
+    """
+    if not isinstance(name, str):
+        return ""
+    return _NAME_NORMALIZE_RE.sub("", name.strip().lower())
+
+
+def extract_paren_content(name: str) -> str:
+    """Return the first parentheses content, normalized, or empty string."""
+    if not isinstance(name, str):
+        return ""
+    m = _PARENS_RE.search(name)
+    if not m:
+        return ""
+    return normalize_tag_name(m.group(1))
+
+
+def strip_parens(name: str) -> str:
+    """Remove all parentheses content from a name."""
+    if not isinstance(name, str):
+        return ""
+    return _PARENS_RE.sub("", name).strip()
+
+
+def compute_acronym(text: str) -> str:
+    """
+    Compute a simple acronym from a phrase:
+    - take first letter of each alphabetic token
+    - lowercase, normalized
+    """
+    if not isinstance(text, str):
+        return ""
+    tokens = re.findall(r"[A-Za-z]+", text)
+    if not tokens:
+        return ""
+    acronym = "".join(t[0] for t in tokens)
+    return normalize_tag_name(acronym)
+
+
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Compute cosine similarity between two vectors."""
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    na = np.linalg.norm(a)
+    nb = np.linalg.norm(b)
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return float(np.dot(a, b) / (na * nb))
 
 # Initialize Azure OpenAI components
 embeddings = AzureOpenAIEmbeddings(
@@ -281,43 +343,163 @@ def get_all_similar_tags(publisher: str, similarity_threshold: float = COSINE_SI
         table_name = f"{publisher}_tags"
         if table_name not in db.table_names():
             raise ValueError(f"No data found for publisher: {publisher}")
-            
+
         table = db.open_table(table_name)
-        all_tags = table.to_pandas().to_dict('records')
-        
-        results = []
-        processed_ids = set()
-        
-        # Sort tags by story count (descending) to prioritize tags with more stories
-        all_tags.sort(key=lambda x: x.get('story_count', 0), reverse=True)
-        
-        total_tags = len(all_tags)
-        
-        for i, tag in enumerate(all_tags):
-            if tag['tag_id'] in processed_ids:
+        df = table.to_pandas()
+        if df.empty:
+            return []
+
+        # Ensure we have a dense index for graph operations
+        df = df.reset_index(drop=True)
+
+        # Ensure required columns exist
+        if "vector" not in df.columns:
+            raise ValueError(f"Publisher table {table_name} does not contain 'vector' column")
+
+        # Normalize names and derive helper fields for string-based matching
+        df["norm_name"] = df["name"].apply(normalize_tag_name)
+        df["base_name"] = df["name"].apply(strip_parens)
+        df["base_norm"] = df["base_name"].apply(normalize_tag_name)
+        df["paren_norm"] = df["name"].apply(extract_paren_content)
+        df["acronym"] = df["base_name"].apply(compute_acronym)
+
+        total_tags = len(df)
+        logger.info(f"Finding similar tags for publisher '{publisher}' ({total_tags} tags)")
+
+        # Map tag_id -> row index for quick lookup
+        id_to_idx: Dict[Any, int] = {row["tag_id"]: idx for idx, row in df.iterrows()}
+
+        # Adjacency list of similar tags (by row index)
+        neighbors: List[set] = [set() for _ in range(total_tags)]
+
+        # Phase 1: build neighbor graph using ANN search + cosine + name/abbreviation heuristic
+        for idx, row in df.iterrows():
+            vec = np.asarray(row["vector"], dtype=float)
+            if vec.size == 0:
                 continue
-                
-            similar_tags = find_similar_tags(tag, all_tags, similarity_threshold)
-            
-            # Filter out any similar tags that have already been processed
-            similar_tags = [t for t in similar_tags if t['tag_id'] not in processed_ids]
-            
-            if similar_tags:  # Only include tags that have similar matches
-                results.append({
-                    'main_tag': tag,
-                    'similar_tags': similar_tags
-                })
-                # Mark both main tag and similar tags as processed
-                processed_ids.add(tag['tag_id'])
-                processed_ids.update(t['tag_id'] for t in similar_tags)
-            
-            # Update progress
+
+            try:
+                search_res = (
+                    table.search(vec)
+                    .limit(NEIGHBOR_K + 1)  # include self, we'll drop it
+                    .to_pandas()
+                )
+            except Exception as e:
+                logger.error(f"Error during neighbor search for tag_id={row.get('tag_id')}: {e}")
+                continue
+
+            main_norm = row["norm_name"]
+            main_paren = row["paren_norm"]
+            main_acronym = row["acronym"]
+
+            for _, nb in search_res.iterrows():
+                nb_id = nb.get("tag_id")
+                if nb_id is None:
+                    continue
+                nb_idx = id_to_idx.get(nb_id)
+                if nb_idx is None or nb_idx == idx:
+                    continue
+
+                nb_name = nb.get("name", "")
+                nb_norm = normalize_tag_name(nb_name)
+                nb_paren = extract_paren_content(nb_name)
+                nb_base = strip_parens(nb_name)
+                nb_acronym = compute_acronym(nb_base)
+
+                # String-based heuristic:
+                # 1) exact normalized name match
+                # 2) acronym ↔ long-form relationship via parentheses or base name
+                string_match = False
+
+                # Exact normalized name match
+                if nb_norm == main_norm:
+                    string_match = True
+                # Expansion contains acronym in parentheses or as acronym
+                elif main_norm and (main_norm == nb_paren or main_norm == nb_acronym):
+                    string_match = True
+                # Reverse: neighbor is short form, main is long form
+                elif nb_norm and (nb_norm == main_paren or nb_norm == main_acronym):
+                    string_match = True
+
+                if not string_match:
+                    continue
+
+                nb_vec = np.asarray(nb.get("vector", []), dtype=float)
+                if nb_vec.size == 0:
+                    continue
+
+                sim = cosine_similarity(vec, nb_vec)
+                if sim < similarity_threshold:
+                    continue
+
+                neighbors[idx].add(nb_idx)
+                neighbors[nb_idx].add(idx)
+
+            # Progress for graph building (0–50%)
             if progress_callback:
-                progress = min(((i + 1) / total_tags) * 100, 100.0)
-                progress_callback(progress, "Finding similar tags")
-        
+                progress = min(((idx + 1) / total_tags) * 50.0, 50.0)
+                progress_callback(progress, "Building similarity graph")
+
+        # Phase 2: find connected components so every tag is in exactly one group
+        visited = [False] * total_tags
+        groups: List[List[int]] = []
+
+        for i in range(total_tags):
+            if visited[i]:
+                continue
+            stack = [i]
+            visited[i] = True
+            component = []
+
+            while stack:
+                cur = stack.pop()
+                component.append(cur)
+                for nb in neighbors[cur]:
+                    if not visited[nb]:
+                        visited[nb] = True
+                        stack.append(nb)
+
+            groups.append(component)
+
+        # Phase 3: build result objects
+        results: List[Dict[str, Any]] = []
+        num_groups = len(groups)
+
+        for gi, comp in enumerate(groups):
+            comp_df = df.iloc[comp]
+            # Choose main tag as one with highest story_count (default 0)
+            comp_df = comp_df.copy()
+            comp_df["story_count_filled"] = comp_df.get("story_count", 0).fillna(0).astype(int)
+            main_row = comp_df.sort_values("story_count_filled", ascending=False).iloc[0]
+            main_idx = int(main_row.name)
+
+            similar_tags: List[Dict[str, Any]] = []
+            main_vec = np.asarray(main_row["vector"], dtype=float)
+
+            for idx in comp:
+                if idx == main_idx:
+                    continue
+                row = df.iloc[idx]
+                nb_vec = np.asarray(row["vector"], dtype=float)
+                sim = cosine_similarity(main_vec, nb_vec)
+                tag_dict = row.to_dict()
+                tag_dict["similarity"] = float(sim)
+                similar_tags.append(tag_dict)
+
+            group_obj = {
+                "main_tag": main_row.to_dict(),
+                "similar_tags": similar_tags,
+            }
+            results.append(group_obj)
+
+            # Progress for grouping (50–100%)
+            if progress_callback:
+                progress = 50.0 + ((gi + 1) / num_groups) * 50.0
+                progress_callback(min(progress, 100.0), "Grouping similar tags", gi + 1, num_groups)
+
+        logger.info(f"Built {len(results)} groups for publisher '{publisher}'")
         return results
-        
+
     except Exception as e:
         logger.error(f"Error getting all similar tags: {str(e)}")
         raise
