@@ -23,7 +23,8 @@ load_dotenv()
 
 # Constants
 COSINE_SIMILARITY_THRESHOLD = 0.8  # Default similarity threshold (80%)
-NEIGHBOR_K = 20  # Number of nearest neighbors to inspect per tag
+ABBREVIATION_THRESHOLD_MULTIPLIER = 0.625  # Abbreviation threshold = user_threshold * 0.625 (e.g., 0.8 -> 0.5)
+NEIGHBOR_K = 50  # Number of nearest neighbors to inspect per tag (increased for better abbreviation matching)
 
 
 _NAME_NORMALIZE_RE = re.compile(r"[\\s._\\-]+")
@@ -409,7 +410,9 @@ def get_all_similar_tags(publisher: str, similarity_threshold: float = COSINE_SI
                 # String-based heuristic:
                 # 1) exact normalized name match
                 # 2) acronym ↔ long-form relationship via parentheses or base name
+                # 3) both tags have the same non-empty abbreviation in parentheses
                 string_match = False
+                is_abbreviation_match = False
 
                 # Exact normalized name match
                 if nb_norm == main_norm:
@@ -417,9 +420,15 @@ def get_all_similar_tags(publisher: str, similarity_threshold: float = COSINE_SI
                 # Expansion contains acronym in parentheses or as acronym
                 elif main_norm and (main_norm == nb_paren or main_norm == nb_acronym):
                     string_match = True
+                    is_abbreviation_match = True
                 # Reverse: neighbor is short form, main is long form
                 elif nb_norm and (nb_norm == main_paren or nb_norm == main_acronym):
                     string_match = True
+                    is_abbreviation_match = True
+                # Both have the same abbreviation in parentheses (e.g., both end with "(SEBI)")
+                elif main_paren and nb_paren and main_paren == nb_paren:
+                    string_match = True
+                    is_abbreviation_match = True
 
                 if not string_match:
                     continue
@@ -429,7 +438,9 @@ def get_all_similar_tags(publisher: str, similarity_threshold: float = COSINE_SI
                     continue
 
                 sim = cosine_similarity(vec, nb_vec)
-                if sim < similarity_threshold:
+                # Use lower threshold for abbreviation matches (proportional to user's threshold)
+                threshold_to_use = (similarity_threshold * ABBREVIATION_THRESHOLD_MULTIPLIER) if is_abbreviation_match else similarity_threshold
+                if sim < threshold_to_use:
                     continue
 
                 neighbors[idx].add(nb_idx)
@@ -689,24 +700,38 @@ def analyze_tag_groups(groups: List[Dict[str, Any]], progress_callback=None) -> 
                 
             # Create prompt for OpenAI to verify name variations
             prompt = f"""
-            Analyze these tags and determine if they are name variations of the same tag:
+            Analyze these tags and determine if they are name variations of the same entity or organization:
 
             Main Tag: {main_tag['name']} (Stories: {main_tag.get('story_count', 0)})
             Similar Tags:
             {chr(10).join([f"- {tag['name']} (Stories: {tag.get('story_count', 0)})" for tag in similar_tags])}
 
-            Please analyze if these tags are name variations of the same tag, considering:
-            1. Exact name variations (e.g., "Share Market" and "ShareMarket")
-            2. Common separators (e.g., dots, spaces, hyphens)
-            3. Case differences
-            4. Common abbreviations
+            Please analyze if these tags refer to the SAME entity and should be merged, considering:
 
-            DO NOT consider semantic similarity if the names are not variations.
-            For example, "Stock Market" and "Share Market" should NOT be merged even if they are related concepts.
+            1. **Name variations with formatting differences:**
+               - Exact names with different separators (e.g., "Share Market" and "ShareMarket")
+               - Punctuation differences (e.g., "SEBI" vs "SEBI.")
+               - Case differences (e.g., "sebi" vs "SEBI")
+
+            2. **Abbreviation and full form relationships:**
+               - Abbreviation alone vs full name with abbreviation in parentheses
+                 Example: "SEBI" and "Securities and Exchange Board of India (SEBI)" → SHOULD MERGE
+               - Full names with same abbreviation in parentheses
+                 Example: "Securities And Exchange Board Of India (SEBI)" and "Securities And Exchanges Board (SEBI)" → SHOULD MERGE
+               - Minor variations in full form but same abbreviation
+                 Example: "World Health Organization (WHO)" and "World Health Organisation (WHO)" → SHOULD MERGE
+
+            3. **What NOT to merge:**
+               - Different entities that are semantically related but have different names
+                 Example: "Stock Market" and "Share Market" → DO NOT MERGE (different terms, not variations)
+               - Different organizations even if in same domain
+                 Example: "Reserve Bank of India (RBI)" and "State Bank of India (SBI)" → DO NOT MERGE
+
+            IMPORTANT: If tags share the same abbreviation in parentheses or one is the abbreviation and another is the full form with that abbreviation, they SHOULD be merged.
 
             Return your analysis in this format:
             CAN_MERGE: [true/false]
-            REASON: [brief explanation of name variation]
+            REASON: [brief explanation - mention if abbreviation/full form relationship, name variation, or why they shouldn't merge]
             """
             
             try:
@@ -749,19 +774,20 @@ def analyze_tag_groups(groups: List[Dict[str, Any]], progress_callback=None) -> 
         logger.error(f"Error analyzing tag groups: {str(e)}")
         raise
 
-def generate_merge_csv(publisher: str, output_path: str = "mergeable_tags.csv", progress_callback=None) -> None:
+def generate_merge_csv(publisher: str, output_path: str = "mergeable_tags.csv", similarity_threshold: float = COSINE_SIMILARITY_THRESHOLD, progress_callback=None) -> None:
     """
     Generate a CSV file with mergeable tags for a publisher.
-    
+
     Args:
         publisher: Name of the publisher
         output_path: Path to save the CSV file
+        similarity_threshold: Minimum cosine similarity threshold
         progress_callback: Callback function to update progress
     """
     try:
         # Get similar tags
         logger.info(f"Getting similar tags for publisher: {publisher}")
-        similar_tag_groups = get_all_similar_tags(publisher)
+        similar_tag_groups = get_all_similar_tags(publisher, similarity_threshold=similarity_threshold)
         logger.info(f"Found {len(similar_tag_groups)} similar tag groups")
         
         # Analyze groups for mergeable tags

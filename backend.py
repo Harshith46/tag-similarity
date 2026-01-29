@@ -216,16 +216,20 @@ def handle_generate_merge_csv():
     try:
         data = request.get_json()
         publisher = data.get('publisher')
-        
+        threshold = data.get('threshold')
+
         if not publisher:
             return jsonify({'error': 'Publisher name is required'}), 400
-            
-        print(f"Generating CSV for publisher: {publisher}")  # Debug log
-        
+
+        if threshold is None:
+            threshold = COSINE_SIMILARITY_THRESHOLD
+
+        print(f"Generating CSV for publisher: {publisher} with threshold: {threshold}")  # Debug log
+
         # Generate CSV file
         output_path = f"mergeable_tags_{publisher}.csv"
         try:
-            generate_merge_csv(publisher, output_path)
+            generate_merge_csv(publisher, output_path, similarity_threshold=threshold)
         except Exception as e:
             print(f"Error in generate_merge_csv: {str(e)}")  # Debug log
             raise
